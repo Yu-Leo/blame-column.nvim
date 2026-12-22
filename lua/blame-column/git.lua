@@ -50,18 +50,23 @@ local function get_last_word(str)
 	return words[#words]
 end
 
-local function get_ordered_times(times_dict)
-	local times = {}
+-- Returns commit hashes ordered oldest -> newest. Commits sharing the same
+-- timestamp are ordered by hash so every commit gets a unique rank.
+local function get_ordered_hashes(commit_times)
+	local hashes = {}
 
-	for k, _ in pairs(times_dict) do
-		times[#times + 1] = k
+	for hash, _ in pairs(commit_times) do
+		hashes[#hashes + 1] = hash
 	end
 
-	table.sort(times, function(a, b)
+	table.sort(hashes, function(a, b)
+		if commit_times[a] ~= commit_times[b] then
+			return commit_times[a] < commit_times[b]
+		end
 		return a < b
 	end)
 
-	return times
+	return hashes
 end
 
 -- parse raw git blame output
@@ -72,7 +77,7 @@ local function parse_blame_output(raw_blame)
 	local commits_cache = {}
 	local line_number = 0
 	local total_commits = 0
-	local times_dict = {}
+	local commit_times = {}
 
 	local max_lens = {
 		author = 0,
@@ -159,7 +164,7 @@ local function parse_blame_output(raw_blame)
 			end
 			commits_cache[full_hash] = vim.deepcopy(current_commit)
 			if current_commit.author_time then
-				times_dict[tonumber(current_commit.author_time)] = current_commit.full_hash
+				commit_times[current_commit.full_hash] = tonumber(current_commit.author_time)
 			end
 
 			table.insert(parsed_lines, current_commit)
@@ -168,10 +173,8 @@ local function parse_blame_output(raw_blame)
 		i = i + 1
 	end
 
-	local times = get_ordered_times(times_dict)
-
-	for k, v in ipairs(times) do
-		commits_cache[times_dict[v]].time_order = k - 1
+	for k, hash in ipairs(get_ordered_hashes(commit_times)) do
+		commits_cache[hash].time_order = k - 1
 	end
 
 	for j = 1, #parsed_lines do
