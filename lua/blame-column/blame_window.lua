@@ -17,6 +17,8 @@ local M = {
 		augroup = nil,
 
 		file_info = nil,
+
+		padded = false,
 	},
 }
 
@@ -135,6 +137,30 @@ M.create_autocmds = function()
 		end,
 	})
 
+	api.nvim_create_autocmd({ "WinScrolled" }, {
+		group = M.state.augroup,
+		callback = function(ev)
+			if M.state.padded and ev.match == tostring(M.state.source_winid) then
+				M.sync_topline()
+			end
+		end,
+	})
+
+	api.nvim_create_autocmd({ "WinResized" }, {
+		group = M.state.augroup,
+		callback = function()
+			M.pad_wrapped_lines()
+		end,
+	})
+
+	api.nvim_create_autocmd({ "OptionSet" }, {
+		group = M.state.augroup,
+		pattern = "wrap",
+		callback = function()
+			M.pad_wrapped_lines()
+		end,
+	})
+
 	api.nvim_create_autocmd({ "WinEnter" }, {
 		group = M.augroup,
 		buffer = M.state.source_bufnr,
@@ -226,12 +252,88 @@ M.create_text_changed_autocmd = function()
 	})
 end
 
+-- With wrap padding the blame buffer carries virtual lines. 'scrollbind' counts
+-- those as scrollable lines, so on large jumps (G, zz, <C-d>) the blame window
+-- lands far from the source window. Mirror the source topline directly instead.
+M.sync_topline = function()
+	local blame_winid, source_winid = M.state.blame_winid, M.state.source_winid
+	if not (blame_winid and api.nvim_win_is_valid(blame_winid) and api.nvim_win_is_valid(source_winid)) then
+		return
+	end
+
+	local topline = vim.fn.getwininfo(source_winid)[1].topline
+	api.nvim_win_call(blame_winid, function()
+		if vim.fn.getwininfo(blame_winid)[1].topline ~= topline then
+			vim.fn.winrestview({ topline = topline, topfill = 0 })
+		end
+	end)
+end
+
 M.sync_bind = function()
-	vim.wo[M.state.blame_winid].scrollbind = true
+	local scrollbind = not M.state.padded
+	vim.wo[M.state.blame_winid].scrollbind = scrollbind
 	vim.wo[M.state.blame_winid].cursorbind = true
-	vim.wo[M.state.source_winid].scrollbind = true
+	vim.wo[M.state.source_winid].scrollbind = scrollbind
 	vim.wo[M.state.source_winid].cursorbind = true
-	api.nvim_command("syncbind")
+	if scrollbind then
+		api.nvim_command("syncbind")
+	else
+		M.sync_topline()
+	end
+end
+
+local pad_ns = api.nvim_create_namespace("blame_column_wrap_padding")
+
+-- When the source window wraps long lines, one buffer line spans several screen
+-- rows while a blame entry spans one. scrollbind aligns windows by buffer line,
+-- not by screen row, so the columns drift apart. Pad each blame entry with blank
+-- virtual lines so it occupies as many rows as its source line.
+M.pad_wrapped_lines = function()
+	local blame_bufnr, source_winid = M.state.blame_bufnr, M.state.source_winid
+	if not (blame_bufnr and api.nvim_buf_is_valid(blame_bufnr)) then
+		return
+	end
+
+	api.nvim_buf_clear_namespace(blame_bufnr, pad_ns, 0, -1)
+
+	local was_padded = M.state.padded
+	M.state.padded = false
+
+	if not (source_winid and api.nvim_win_is_valid(source_winid)) or not vim.wo[source_winid].wrap then
+		if was_padded and M.state.blame_winid and api.nvim_win_is_valid(M.state.blame_winid) then
+			M.sync_bind()
+		end
+		return
+	end
+
+	local source_bufnr = api.nvim_win_get_buf(source_winid)
+	local text_width = api.nvim_win_get_width(source_winid) - vim.fn.getwininfo(source_winid)[1].textoff
+	local source_lines = api.nvim_buf_get_lines(source_bufnr, 0, -1, false)
+	local blame_line_count = api.nvim_buf_line_count(blame_bufnr)
+
+	for idx, text in ipairs(source_lines) do
+		if idx > blame_line_count then
+			break
+		end
+		-- Cheap check first: only lines wider than the window can wrap.
+		if vim.fn.strdisplaywidth(text) > text_width then
+			local height = api.nvim_win_text_height(source_winid, { start_row = idx - 1, end_row = idx - 1 }).all
+			if height > 1 then
+				local filler = {}
+				for _ = 1, height - 1 do
+					filler[#filler + 1] = { { "", "" } }
+				end
+				api.nvim_buf_set_extmark(blame_bufnr, pad_ns, idx - 1, 0, { virt_lines = filler })
+				M.state.padded = true
+			end
+		end
+	end
+
+	if M.state.padded ~= was_padded and M.state.blame_winid and api.nvim_win_is_valid(M.state.blame_winid) then
+		M.sync_bind()
+	elseif M.state.padded then
+		M.sync_topline()
+	end
 end
 
 ---@param file_info blameColumn.FileInfo
@@ -256,6 +358,8 @@ M.update_blame_buf = function(file_info)
 	else
 		utils.hl_blame_by_lines(M.state.blame_bufnr, enriched_lines)
 	end
+
+	M.pad_wrapped_lines()
 end
 
 M.setup_for_source_bufnr = function()
